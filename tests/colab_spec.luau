@@ -209,8 +209,11 @@ test("classify_error categorizes auth and ssh key errors", function()
 	local k2 = colab.classify_error(1, "Unsupported ssh-rsa key; ed25519 required", "")
 	assert_eq(k2, "key", "key classified")
 	local k3, d3 = colab.classify_error(2, "\n  connection reset by peer  \n", "")
-	assert_eq(k3, "failed", "generic failed")
+	assert_eq(k3, "network", "connection reset classified as network")
 	assert_eq(d3, "connection reset by peer", "first line detail")
+	local k4, d4 = colab.classify_error(2, "\n  unexpected server error  \n", "")
+	assert_eq(k4, "failed", "generic failed")
+	assert_eq(d4, "unexpected server error", "generic first line detail")
 end)
 
 local UPDATE_BANNER = table.concat({
@@ -339,7 +342,7 @@ test("reconcile_refresh catches hidden auth failure on empty sessions", function
 		prev_sessions = nil,
 		prev_usage = nil,
 	})
-	assert_eq(outcome.updated_sessions, true, "sessions updated")
+	assert_eq(outcome.updated_sessions, false, "sessions retained when usage fails")
 	assert_eq(outcome.problem_kind, "auth", "hidden auth failure surfaced")
 	assert_eq(outcome.problem_detail, "Error: invalid OAuth credentials", "auth detail stripped")
 
@@ -563,6 +566,96 @@ test("format_widget_view formats idle, burning, orphan, low CU, empty, and error
 
 	local low = colab.format_widget_view({ balance = "8.50", rate = "0.00/hr", assignments = "0" }, nil, nil)
 	assert_eq(low.tone, "warning", "low balance warning tone")
+end)
+
+test("extract_error_detail and classify_error handle wrapped Rich Unicode and ASCII SSL tracebacks", function()
+	local unicode_tb = table.concat({
+		"┌───────────────────── Traceback (most recent call last) ──────────────────────┐",
+		"│ C:\\Users\\u\\.venv\\Lib\\site-packages\\google\\oauth2\\credentials.py:401          │",
+		"│   ssh key note: ed25519 check in frame                                       │",
+		"└──────────────────────────────────────────────────────────────────────────────┘",
+		"SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of ",
+		"protocol (_ssl.c:1032)",
+	}, "\n")
+	local expected = "SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1032)"
+	assert_eq(colab.extract_error_detail(unicode_tb), expected, "unicode traceback unwrapped")
+	local uk, ud = colab.classify_error(1, unicode_tb, "")
+	assert_eq(uk, "network", "unicode SSL traceback classified as network")
+	assert_eq(ud, expected, "unicode SSL detail preserved")
+
+	local ascii_tb = table.concat({
+		"+--------------------- Traceback (most recent call last) ----------------------+",
+		"| C:\\Users\\u\\.venv\\Lib\\site-packages\\google\\oauth2\\credentials.py:401          |",
+		"|   ed25519 mentioned in traceback body                                        |",
+		"--------------------------------------------------------------------------------",
+		"SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of ",
+		"protocol (_ssl.c:1032)",
+	}, "\n")
+	assert_eq(colab.extract_error_detail(ascii_tb), expected, "ascii traceback unwrapped")
+	local ak, ad = colab.classify_error(1, ascii_tb, "")
+	assert_eq(ak, "network", "ascii SSL traceback classified as network")
+	assert_eq(ad, expected, "ascii SSL detail preserved")
+end)
+
+test("classify_error treats timed_out as network", function()
+	local kind, detail = colab.classify_error(-1, "", "", true)
+	assert_eq(kind, "network", "timed_out kind")
+	assert_eq(detail, "Command timed out waiting for Google Colab", "timed_out detail")
+end)
+
+test("reconcile_refresh retains prev_sessions when empty sessions pairs with network usage failure", function()
+	local prev_sessions = colab.parse_sessions("[train-t4] m-s-keep | Hardware: T4 | Shape: STANDARD | Variant: GPU")
+	local outcome = colab.reconcile_refresh({
+		sess_ok = true,
+		sess_stdout = "[colab] No active sessions.\n",
+		sess_stderr = "",
+		sess_status = 0,
+		usage_ok = false,
+		usage_stdout = "",
+		usage_stderr = "SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol",
+		usage_err_status = 1,
+		prev_sessions = prev_sessions,
+		prev_usage = nil,
+	})
+	assert_eq(outcome.updated_sessions, false, "empty list not authoritative on network failure")
+	assert_true(outcome.sessions ~= nil and #outcome.sessions == 1 and outcome.sessions[1].endpoint == "m-s-keep", "prev_sessions retained")
+	assert_eq(outcome.problem_kind, "network", "network problem surfaced")
+end)
+
+test("merge_sessions refuses mismatched endpoint status and preserves prev_sessions when statuses is nil", function()
+	local replaced = colab.parse_sessions("[train-t4] m-s-new | Hardware: T4 | Shape: STANDARD | Variant: GPU")
+	local old_status = colab.parse_status(table.concat({
+		"[train-t4] m-s-old | Hardware: T4 | Shape: STANDARD | Variant: GPU | Status: BUSY (old.py)",
+		"  Last Execution: old.py at 09:00:00",
+	}, "\n"))
+	local after_replace = colab.merge_sessions(replaced, old_status, nil)
+	assert_eq(after_replace[1].status, "UNKNOWN", "does not attach old endpoint BUSY status")
+	assert_eq(after_replace[1].running, nil, "does not attach old endpoint running command")
+
+	local prev = colab.merge_sessions(
+		colab.parse_sessions("[train-t4] m-s-old | Hardware: T4 | Shape: STANDARD | Variant: GPU"),
+		old_status,
+		nil
+	)
+	local same_ep = colab.parse_sessions("[train-t4] m-s-old | Hardware: T4 | Shape: STANDARD | Variant: GPU")
+	local preserved = colab.merge_sessions(same_ep, nil, nil, prev)
+	assert_eq(preserved[1].status, "BUSY", "preserves status for matching name+endpoint")
+	assert_eq(preserved[1].running, "old.py", "preserves running for matching name+endpoint")
+	assert_eq(preserved[1].last_exec, "old.py at 09:00:00", "preserves last_exec for matching name+endpoint")
+
+	local diff_ep = colab.merge_sessions(replaced, nil, nil, prev)
+	assert_eq(diff_ep[1].status, "UNKNOWN", "does not carry prev status to different endpoint")
+end)
+
+test("build_colab_url allowlists Colab hosts and rejects untrusted URLs", function()
+	local prod = "https://colab.research.google.com/notebooks/empty.ipynb?dbu=custom"
+	local runtime = "https://8080-m-s-abc123.us-west1.colab.dev/term"
+	assert_eq(colab.build_colab_url(prod), prod, "colab.research.google.com allowed")
+	assert_eq(colab.build_colab_url(runtime), runtime, "*.colab.dev allowed")
+	assert_eq(colab.build_colab_url("https://evil.example/phish"), nil, "untrusted host rejected")
+	assert_eq(colab.build_colab_url("https://user@colab.dev/x"), nil, "userinfo and bare colab.dev rejected")
+	assert_eq(colab.build_colab_url("https://user@8080-m-s-abc.colab.dev/x"), nil, "userinfo on subdomain rejected")
+	assert_eq(colab.build_colab_url("https://colab.research.google.com/x'y"), nil, "quote rejected")
 end)
 
 print(string.format("colab_spec: %d passed, %d failed", passed, failed))

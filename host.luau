@@ -57,6 +57,7 @@ type State = {
 	problem: Problem?,
 	timer: TimerHandle?,
 	sync_timer: TimerHandle?,
+	retry_timers: { TimerHandle },
 	stopped: boolean,
 }
 
@@ -184,6 +185,25 @@ local function remove_ephemeral_entry(pane_key: string)
 	pcall(tern.kv.set, colab.KV.ephemeral_panes, if next(copy) ~= nil then copy else nil)
 end
 
+local function remove_ephemeral_by_session(session_name: string)
+	local ok, raw = pcall(tern.kv.get, colab.KV.ephemeral_panes)
+	if not ok or type(raw) ~= "table" then
+		return
+	end
+	local copy: { [string]: any } = {}
+	local changed = false
+	for k, v in pairs(raw :: { [any]: any }) do
+		if type(v) == "table" and v.session == session_name then
+			changed = true
+		else
+			copy[tostring(k)] = v
+		end
+	end
+	if changed then
+		pcall(tern.kv.set, colab.KV.ephemeral_panes, if next(copy) ~= nil then copy else nil)
+	end
+end
+
 local function read_mutation_key(): string
 	local ok, mut = pcall(tern.kv.get, colab.KV.mutation)
 	if ok then
@@ -230,6 +250,10 @@ local function retire(state: State)
 		state.sync_timer:cancel()
 		state.sync_timer = nil
 	end
+	for _, t in state.retry_timers do
+		t:cancel()
+	end
+	table.clear(state.retry_timers)
 	if running[state.cx.pane] == state then
 		running[state.cx.pane] = nil
 	end
@@ -298,6 +322,16 @@ local function move_cursor(state: State, to: number)
 	state.cursor = next_key
 end
 
+local function session_matches_target(live: colab.SessionInfo, target: colab.SessionInfo): boolean
+	if live.key ~= target.key then
+		return false
+	end
+	if target.endpoint ~= "" and live.endpoint ~= target.endpoint then
+		return false
+	end
+	return true
+end
+
 local function reconcile_confirm(state: State)
 	local c = state.confirm
 	if not c then
@@ -305,12 +339,13 @@ local function reconcile_confirm(state: State)
 	end
 	local sessions = state.sessions or {}
 	if c.kind == "stop_one" then
-		if not find_session_by_key(state, c.session.key) then
+		local found = find_session_by_key(state, c.session.key)
+		if not found or not session_matches_target(found, c.session) then
 			state.confirm = nil
 		end
 	elseif c.kind == "restart_kernel" then
 		local found = find_session_by_key(state, c.session.key)
-		if not found or found.orphaned then
+		if not found or found.orphaned or not session_matches_target(found, c.session) then
 			state.confirm = nil
 		end
 	elseif c.kind == "stop_orphans" then
@@ -323,7 +358,7 @@ local function reconcile_confirm(state: State)
 		local remaining: { colab.SessionInfo } = {}
 		for _, t in c.targets do
 			local live = live_by_key[t.key]
-			if live then
+			if live and session_matches_target(live, t) then
 				table.insert(remaining, live)
 			end
 		end
@@ -340,7 +375,7 @@ local function reconcile_confirm(state: State)
 		local remaining: { colab.SessionInfo } = {}
 		for _, t in c.targets do
 			local live = live_by_key[t.key]
-			if live then
+			if live and session_matches_target(live, t) then
 				table.insert(remaining, live)
 			end
 		end
@@ -608,6 +643,13 @@ local function make_problem(kind: string, detail: string): Problem
 			title = "Ed25519/ECDSA SSH key missing",
 			detail = if detail ~= "" then detail .. " — " .. hint else hint,
 		}
+	elseif kind == "network" then
+		local hint = "Check your proxy/VPN connection and retry."
+		return {
+			kind = "network",
+			title = "Network / TLS error querying Google Colab",
+			detail = if detail ~= "" then detail .. " — " .. hint else hint,
+		}
 	end
 	return {
 		kind = kind,
@@ -652,10 +694,12 @@ local function refresh(state: State)
 				sess_stdout = if sr then sr.stdout else "",
 				sess_stderr = if sr then sr.stderr else "",
 				sess_status = if sr then sr.status else -1,
+				sess_timed_out = sr ~= nil and sr.timed_out,
 				usage_ok = ur ~= nil and ur.status == 0,
 				usage_stdout = if ur then ur.stdout else "",
 				usage_stderr = if ur then ur.stderr else nil,
 				usage_err_status = if ur and ur.status ~= 0 then ur.status else nil,
+				usage_timed_out = ur ~= nil and ur.timed_out,
 				status_ok = status_res ~= nil and status_res.status == 0,
 				status_stdout = if status_res then status_res.stdout else nil,
 				prev_sessions = state.sessions,
@@ -716,7 +760,38 @@ local function refresh(state: State)
 			finalize()
 		end
 
-		run_colab(bin, { "sessions" }, CMD_TIMEOUT_MS, function(res: ProcessResult)
+		local function run_readonly(args: { string }, cb: (ProcessResult) -> ())
+			run_colab(bin, args, CMD_TIMEOUT_MS, function(res: ProcessResult)
+				if not is_alive(state) then
+					return
+				end
+				if res.status ~= 0 then
+					local kind = colab.classify_error(res.status, res.stderr, res.stdout, res.timed_out)
+					if kind == "network" then
+						local t: TimerHandle? = nil
+						t = tern.timer(800, function()
+							if t then
+								local idx = table.find(state.retry_timers, t)
+								if idx then
+									table.remove(state.retry_timers, idx)
+								end
+							end
+							if not is_alive(state) then
+								return
+							end
+							run_colab(bin, args, CMD_TIMEOUT_MS, cb)
+						end)
+						if t then
+							table.insert(state.retry_timers, t)
+						end
+						return
+					end
+				end
+				cb(res)
+			end)
+		end
+
+		run_readonly({ "sessions" }, function(res: ProcessResult)
 			sess_res = res
 			base_pending -= 1
 			if res.status == 0 and is_alive(state) then
@@ -740,7 +815,7 @@ local function refresh(state: State)
 			maybe_finish()
 		end)
 
-		run_colab(bin, { "usage" }, CMD_TIMEOUT_MS, function(res: ProcessResult)
+		run_readonly({ "usage" }, function(res: ProcessResult)
 			usage_res = res
 			base_pending -= 1
 			maybe_finish()
@@ -878,8 +953,10 @@ local function stop_one_session(
 	bin: string,
 	s: colab.SessionInfo,
 	py_bin: string?,
-	cb: (ok: boolean, detail: string?, missing_py: boolean) -> ()
+	cb: (ok: boolean, detail: string?, missing_py: boolean) -> (),
+	allow_retry: boolean?
 )
+	local can_retry = allow_retry ~= false
 	local spec, spec_err = colab.build_stop_spec(s, py_bin)
 	if not spec then
 		cb(false, spec_err or "cannot stop session", s.orphaned and (not py_bin or py_bin == ""))
@@ -887,14 +964,28 @@ local function stop_one_session(
 	end
 	run_spec(bin, spec, function(res: ProcessResult)
 		if res.status == 0 then
+			if not s.orphaned then
+				remove_ephemeral_by_session(s.name)
+			end
 			cb(true, nil, false)
 			return
 		end
 		if spec.kind == "python" and is_import_error(res) then
 			pcall(tern.kv.set, colab.KV.resolved_python, nil)
 			state.py_bin = nil
+			if can_retry then
+				probe_python(state.bin, function(next_py: string?)
+					if next_py then
+						state.py_bin = next_py
+						stop_one_session(state, bin, s, next_py, cb, false)
+						return
+					end
+					cb(false, "no compatible Python interpreter found for unassign", s.orphaned)
+				end)
+				return
+			end
 		end
-		local _, detail = colab.classify_error(res.status, res.stderr, res.stdout)
+		local _, detail = colab.classify_error(res.status, res.stderr, res.stdout, res.timed_out)
 		cb(false, detail, false)
 	end)
 end
@@ -946,6 +1037,9 @@ local function stop_batch(state: State, cx: BlockCx, targets: { colab.SessionInf
 					if next_idx <= total then
 						launch_more()
 					elseif in_flight == 0 then
+						if ok_count > 0 then
+							bump_mutation(if is_alive(state) then state else nil, op, nil)
+						end
 						if not is_alive(state) then
 							return
 						end
@@ -956,7 +1050,6 @@ local function stop_batch(state: State, cx: BlockCx, targets: { colab.SessionInf
 						else
 							cx:toast("error", summary, first_err)
 						end
-						bump_mutation(state, op, nil)
 						refresh(state)
 					end
 				end)
@@ -1046,7 +1139,7 @@ local function execute_confirm(state: State, cx: BlockCx)
 				bump_mutation(state, "restart-kernel", s.name)
 				refresh(state)
 			else
-				local _, detail = colab.classify_error(res.status, res.stderr, res.stdout)
+				local _, detail = colab.classify_error(res.status, res.stderr, res.stdout, res.timed_out)
 				cx:toast("error", "Failed to restart kernel for " .. s.name, detail)
 				cx:render()
 			end
@@ -1055,6 +1148,9 @@ local function execute_confirm(state: State, cx: BlockCx)
 end
 
 local function stop_leaked(state: State, pane_key: string, cx: BlockCx)
+	if state.action_msg then
+		return
+	end
 	local target: LeakedItem? = nil
 	for _, item in state.leaked do
 		if item.pane_key == pane_key then
@@ -1090,7 +1186,7 @@ local function stop_leaked(state: State, pane_key: string, cx: BlockCx)
 			bump_mutation(state, "stop", safe)
 			refresh(state)
 		else
-			local _, detail = colab.classify_error(res.status, res.stderr, res.stdout)
+			local _, detail = colab.classify_error(res.status, res.stderr, res.stdout, res.timed_out)
 			cx:toast("error", "Failed to stop leaked " .. safe, detail)
 			cx:render()
 		end
@@ -1098,6 +1194,10 @@ local function stop_leaked(state: State, pane_key: string, cx: BlockCx)
 end
 
 local function request_stop_one(state: State, s: colab.SessionInfo?, cx: BlockCx)
+	if state.action_msg then
+		cx:toast("info", "Action in progress", state.action_msg)
+		return
+	end
 	if not s then
 		cx:toast("info", "No session selected", nil)
 		return
@@ -1107,6 +1207,10 @@ local function request_stop_one(state: State, s: colab.SessionInfo?, cx: BlockCx
 end
 
 local function request_stop_orphans(state: State, cx: BlockCx)
+	if state.action_msg then
+		cx:toast("info", "Action in progress", state.action_msg)
+		return
+	end
 	local orphans: { colab.SessionInfo } = {}
 	for _, s in state.sessions or {} do
 		if s.orphaned then
@@ -1122,6 +1226,10 @@ local function request_stop_orphans(state: State, cx: BlockCx)
 end
 
 local function request_stop_all(state: State, cx: BlockCx)
+	if state.action_msg then
+		cx:toast("info", "Action in progress", state.action_msg)
+		return
+	end
 	local all = state.sessions or {}
 	if #all == 0 then
 		cx:toast("info", "No active runtimes", nil)
@@ -1132,6 +1240,10 @@ local function request_stop_all(state: State, cx: BlockCx)
 end
 
 local function request_restart_kernel(state: State, s: colab.SessionInfo?, cx: BlockCx)
+	if state.action_msg then
+		cx:toast("info", "Action in progress", state.action_msg)
+		return
+	end
 	if not s then
 		cx:toast("info", "No session selected", nil)
 		return
@@ -1590,9 +1702,12 @@ local def: BlockDef<State> = {
 			pending_refresh = false,
 			action_msg = nil,
 			fetched = snap_fetched,
-			problem = if snap_problem_kind then make_problem(snap_problem_kind, "") else nil,
+			problem = if snap_problem_kind
+				then make_problem(snap_problem_kind, if snap_problem_kind == "failed" then "Retry to refresh session status." else "")
+				else nil,
 			timer = nil,
 			sync_timer = nil,
+			retry_timers = {},
 			stopped = false,
 		}
 		running[cx.pane] = state

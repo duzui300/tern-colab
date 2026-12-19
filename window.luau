@@ -7,6 +7,7 @@ local BATCH_CONCURRENCY = 2
 local MISSING_PYTHON_DETAIL = "no compatible Python interpreter found"
 local glimpse_panes: { [number]: boolean } = {}
 local ephemeral_sessions: { [number]: string } = {}
+local provisioning_names: { [string]: boolean } = {}
 
 type SessionCallback = (sessions: { colab.SessionInfo }?, err_kind: string?, err_detail: string?, cx: WindowCx?) -> ()
 
@@ -95,6 +96,25 @@ local function set_ephemeral_kv(pane_key: string, entry: colab.EphemeralEntry?)
 	local map = read_ephemeral_kv()
 	map[pane_key] = entry :: any
 	pcall(tern.kv.set, colab.KV.ephemeral_panes, if next(map) ~= nil then map else nil)
+end
+
+local function clear_ephemeral_for_session(session_name: string)
+	for pane, name in pairs(ephemeral_sessions) do
+		if name == session_name then
+			ephemeral_sessions[pane] = nil
+		end
+	end
+	local map = read_ephemeral_kv()
+	local changed = false
+	for k, entry in pairs(map) do
+		if entry.session == session_name then
+			map[k] = nil
+			changed = true
+		end
+	end
+	if changed then
+		pcall(tern.kv.set, colab.KV.ephemeral_panes, if next(map) ~= nil then map else nil)
+	end
 end
 
 local function generate_session_name(preset_id: string): string
@@ -284,7 +304,7 @@ local function run_colab(
 					return
 				end
 				if res.status ~= 0 then
-					local kind, detail = colab.classify_error(res.status, res.stderr, res.stdout)
+					local kind, detail = colab.classify_error(res.status, res.stderr, res.stdout, res.timed_out)
 					cb(nil, kind, detail, next_cx)
 					return
 				end
@@ -367,7 +387,7 @@ local function run_spec(
 					return
 				end
 				if res.status ~= 0 then
-					local kind, detail = colab.classify_error(res.status, res.stderr, res.stdout)
+					local kind, detail = colab.classify_error(res.status, res.stderr, res.stdout, res.timed_out)
 					cb(res, kind, detail, next_cx)
 					return
 				end
@@ -405,8 +425,8 @@ local function fetch_sessions(cb: SessionCallback)
 			usage_cx: WindowCx?
 		)
 			local active_cx = usage_cx or next_cx
-			if u_kind == "auth" then
-				cb(nil, "auth", u_detail or "", active_cx)
+			if u_kind ~= nil then
+				cb(nil, u_kind, u_detail or "", active_cx)
 				return
 			end
 			cb(sessions, nil, nil, active_cx)
@@ -456,6 +476,9 @@ local function stop_ephemeral(cx: WindowCx, pane_key: string, session_name: stri
 					return
 				end
 			end
+			if read_ephemeral_kv()[pane_key] == nil then
+				return
+			end
 			entry.status = "leaked"
 			set_ephemeral_kv(pane_key, entry)
 			toast_cli_error(check_cx, "Leaked ephemeral Colab runtime: " .. session_name, err_kind, err_detail or "")
@@ -470,7 +493,11 @@ tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
 		return
 	end
 	ephemeral_sessions[ev.pane] = nil
-	stop_ephemeral(cx, tostring(ev.pane), session_name)
+	local pane_key = tostring(ev.pane)
+	if read_ephemeral_kv()[pane_key] == nil then
+		return
+	end
+	stop_ephemeral(cx, pane_key, session_name)
 end)
 
 local ephemeral_timer: TimerHandle? = nil
@@ -488,7 +515,10 @@ local function schedule_ephemeral_poll()
 			for pane, session_name in pairs(ephemeral_sessions) do
 				if cx.session:pane(pane) == nil then
 					ephemeral_sessions[pane] = nil
-					stop_ephemeral(cx, tostring(pane), session_name)
+					local pane_key = tostring(pane)
+					if read_ephemeral_kv()[pane_key] ~= nil then
+						stop_ephemeral(cx, pane_key, session_name)
+					end
 				end
 			end
 		end
@@ -507,7 +537,8 @@ tern.on("window_start", function(cx: WindowCx)
 	for pane_key, entry in pairs(entries) do
 		if entry.window_key == my_key then
 			local pane_id = tonumber(pane_key)
-			if pane_id ~= nil and cx.session:pane(pane_id) ~= nil then
+			local p = if pane_id ~= nil then cx.session:pane(pane_id) else nil
+			if pane_id ~= nil and p ~= nil and (p.kind == nil or p.kind == "terminal") then
 				if entry.status == "active" then
 					ephemeral_sessions[pane_id] = entry.session
 					watching = true
@@ -528,10 +559,13 @@ tern.on("window_start", function(cx: WindowCx)
 	fetch_sessions(function(
 		sessions: { colab.SessionInfo }?,
 		err_kind: string?,
-		_err_detail: string?,
+		err_detail: string?,
 		fetch_cx: WindowCx?
 	)
 		if err_kind ~= nil or sessions == nil then
+			local active_cx = fetch_cx or cx
+			local detail = if err_detail and err_detail ~= "" then err_detail else (err_kind or "unknown error")
+			active_cx:toast("error", "Could not verify ephemeral runtime(s)", detail)
 			return
 		end
 		local active_names: { [string]: boolean } = {}
@@ -563,7 +597,8 @@ local function stop_orphan_with_py(
 	py_bin: string?,
 	allow_open_url: boolean,
 	allow_retry: boolean,
-	cb: (ok: boolean, detail: string?, done_cx: WindowCx?) -> ()
+	cb: (ok: boolean, detail: string?, done_cx: WindowCx?) -> (),
+	on_py_retry: ((next_py: string?) -> ())?
 )
 	if py_bin == nil or py_bin == "" then
 		local url = colab.build_colab_url(s.endpoint)
@@ -596,6 +631,9 @@ local function stop_orphan_with_py(
 			pcall(tern.kv.set, colab.KV.resolved_python, nil)
 			if allow_retry then
 				resolve_python_async(function(next_py: string?, py_cx: WindowCx?)
+					if on_py_retry then
+						on_py_retry(next_py)
+					end
 					stop_orphan_with_py(py_cx or finish_cx, s, next_py, allow_open_url, false, cb)
 				end)
 				return
@@ -611,7 +649,9 @@ local function stop_session_obj(
 	allow_open_url: boolean,
 	cb: (ok: boolean, detail: string?, done_cx: WindowCx?) -> (),
 	resolved_py_ready: boolean?,
-	resolved_py: string?
+	resolved_py: string?,
+	allow_py_retry: boolean?,
+	on_py_retry: ((next_py: string?) -> ())?
 )
 	if not s.orphaned then
 		local spec, spec_err = colab.build_stop_spec(s, nil)
@@ -624,6 +664,7 @@ local function stop_session_obj(
 				cb(false, err_detail or err_kind, done_cx or cx)
 				return
 			end
+			clear_ephemeral_for_session(s.name)
 			bump_mutation("stop", s.name)
 			cb(true, nil, done_cx or cx)
 		end)
@@ -631,12 +672,12 @@ local function stop_session_obj(
 	end
 
 	if resolved_py_ready then
-		stop_orphan_with_py(cx, s, resolved_py, allow_open_url, false, cb)
+		stop_orphan_with_py(cx, s, resolved_py, allow_open_url, allow_py_retry == true, cb, on_py_retry)
 		return
 	end
 
 	resolve_python_async(function(py_bin: string?, py_cx: WindowCx?)
-		stop_orphan_with_py(py_cx or cx, s, py_bin, allow_open_url, true, cb)
+		stop_orphan_with_py(py_cx or cx, s, py_bin, allow_open_url, true, cb, on_py_retry)
 	end)
 end
 
@@ -695,6 +736,11 @@ local function prompt_and_launch_preset(cx: WindowCx, preset: colab.Preset, ephe
 			return generate_session_name(preset.id)
 		end,
 		function(prompt_cx: WindowCx, session_name: string)
+			if provisioning_names[session_name] then
+				prompt_cx:toast("info", "Already provisioning", session_name)
+				return
+			end
+			provisioning_names[session_name] = true
 			fetch_sessions(function(
 				sessions: { colab.SessionInfo }?,
 				err_kind: string?,
@@ -703,6 +749,7 @@ local function prompt_and_launch_preset(cx: WindowCx, preset: colab.Preset, ephe
 			)
 				local active_cx = fetch_cx or prompt_cx
 				if err_kind ~= nil then
+					provisioning_names[session_name] = nil
 					toast_cli_error(active_cx, "Failed to list Colab sessions", err_kind, err_detail or "")
 					return
 				end
@@ -716,6 +763,7 @@ local function prompt_and_launch_preset(cx: WindowCx, preset: colab.Preset, ephe
 					end
 				end
 				if existing ~= nil then
+					provisioning_names[session_name] = nil
 					if ephemeral then
 						active_cx:toast(
 							"error",
@@ -735,6 +783,7 @@ local function prompt_and_launch_preset(cx: WindowCx, preset: colab.Preset, ephe
 					detail: string?,
 					done_cx: WindowCx?
 				)
+					provisioning_names[session_name] = nil
 					local launch_cx = done_cx or active_cx
 					if new_err ~= nil then
 						toast_cli_error(launch_cx, "Failed to provision " .. session_name, new_err, detail or "")
@@ -951,7 +1000,7 @@ local function stop_session_flow(cx: WindowCx)
 				local stop_cx = done_cx or pick_cx
 				if ok then
 					stop_cx:toast("success", if target.orphaned then "Unassigned runtime" else "Stopped Colab session", label)
-				elseif detail ~= "no compatible Python interpreter found" then
+				elseif detail ~= MISSING_PYTHON_DETAIL then
 					stop_cx:toast("error", "Failed to stop " .. label, detail or "")
 				end
 			end)
@@ -990,6 +1039,7 @@ local function stop_batch_flow(cx: WindowCx, targets: { colab.SessionInfo }, op:
 			local ok_count = 0
 			local fail_count = 0
 			local first_err: string? = nil
+			local py_retried = false
 
 			local function launch_more()
 				while in_flight < BATCH_CONCURRENCY and next_idx <= n do
@@ -1018,9 +1068,14 @@ local function stop_batch_flow(cx: WindowCx, targets: { colab.SessionInfo }, op:
 							else
 								finish_cx:toast("error", summary, first_err)
 							end
-							bump_mutation(op, nil)
+							if ok_count > 0 then
+								bump_mutation(op, nil)
+							end
 						end
-					end, true, py_bin)
+					end, true, py_bin, not py_retried, function(next_py: string?)
+						py_retried = true
+						py_bin = next_py
+					end)
 				end
 			end
 
@@ -1368,6 +1423,21 @@ tern.command({
 tern.bind("alt+shift+cmd+c", "plugin.tern-colab.open")
 tern.bind("alt+shift+cmd+g", "plugin.tern-colab.connect")
 
+local function confirm_link_action(cx: WindowCx, label: string, icon: string, on_confirm: (WindowCx) -> ())
+	cx:pick({
+		placeholder = label .. "?",
+		items = {
+			{ id = "confirm", label = label, icon = icon },
+			{ id = "cancel", label = "Cancel" },
+		},
+	}):next(function(item: PickItem?, _err: string?, next_cx: WindowCx?)
+		if item == nil or item.id ~= "confirm" then
+			return
+		end
+		on_confirm(next_cx or cx)
+	end)
+end
+
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local prefix = "colab-ssh://"
 	if string.sub(link.url, 1, #prefix) ~= prefix then
@@ -1416,14 +1486,16 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				kind = "named",
 				status = "UNKNOWN",
 			}
-			cx:toast("info", "Stopping Colab session…", name)
-			stop_session_obj(cx, target, true, function(ok: boolean, detail: string?, done_cx: WindowCx?)
-				local stop_cx = done_cx or cx
-				if ok then
-					stop_cx:toast("success", "Stopped Colab session", name)
-				else
-					stop_cx:toast("error", "Failed to stop " .. name, detail or "")
-				end
+			confirm_link_action(cx, "Confirm stop " .. name, "stop", function(confirm_cx: WindowCx)
+				confirm_cx:toast("info", "Stopping Colab session…", name)
+				stop_session_obj(confirm_cx, target, true, function(ok: boolean, detail: string?, done_cx: WindowCx?)
+					local stop_cx = done_cx or confirm_cx
+					if ok then
+						stop_cx:toast("success", "Stopped Colab session", name)
+					else
+						stop_cx:toast("error", "Failed to stop " .. name, detail or "")
+					end
+				end)
 			end)
 		elseif q.endpoint and q.endpoint ~= "" then
 			local ep = colab.sanitize_endpoint(q.endpoint)
@@ -1442,14 +1514,16 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				kind = "orphaned",
 				status = "UNKNOWN",
 			}
-			cx:toast("info", "Unassigning runtime…", ep)
-			stop_session_obj(cx, target, true, function(ok: boolean, detail: string?, done_cx: WindowCx?)
-				local stop_cx = done_cx or cx
-				if ok then
-					stop_cx:toast("success", "Unassigned runtime", ep)
-				elseif detail ~= "no compatible Python interpreter found" then
-					stop_cx:toast("error", "Failed to stop " .. ep, detail or "")
-				end
+			confirm_link_action(cx, "Confirm unassign " .. ep, "stop", function(confirm_cx: WindowCx)
+				confirm_cx:toast("info", "Unassigning runtime…", ep)
+				stop_session_obj(confirm_cx, target, true, function(ok: boolean, detail: string?, done_cx: WindowCx?)
+					local stop_cx = done_cx or confirm_cx
+					if ok then
+						stop_cx:toast("success", "Unassigned runtime", ep)
+					elseif detail ~= MISSING_PYTHON_DETAIL then
+						stop_cx:toast("error", "Failed to stop " .. ep, detail or "")
+					end
+				end)
 			end)
 		else
 			stop_session_flow(cx)
@@ -1494,7 +1568,18 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		end
 		return { handled = true }
 	elseif action == "restart-kernel" then
-		restart_kernel_flow(cx, if q.session and q.session ~= "" then q.session else nil)
+		if q.session and q.session ~= "" then
+			local name = colab.sanitize_name(q.session)
+			if name == nil then
+				cx:toast("error", "Invalid session name", q.session)
+				return { handled = true }
+			end
+			confirm_link_action(cx, "Confirm restart kernel for " .. name, "repeat", function(confirm_cx: WindowCx)
+				restart_kernel_flow(confirm_cx, name)
+			end)
+		else
+			restart_kernel_flow(cx, nil)
+		end
 		return { handled = true }
 	elseif action == "ssh-config" then
 		start_ssh_config_flow(cx)

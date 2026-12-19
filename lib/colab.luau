@@ -78,10 +78,12 @@ export type RefreshInput = {
 	sess_stdout: string,
 	sess_stderr: string,
 	sess_status: number,
+	sess_timed_out: boolean?,
 	usage_ok: boolean,
 	usage_stdout: string,
 	usage_stderr: string?,
 	usage_err_status: number?,
+	usage_timed_out: boolean?,
 	status_ok: boolean?,
 	status_stdout: string?,
 	prev_sessions: { SessionInfo }?,
@@ -401,9 +403,11 @@ end
 function Colab.merge_sessions(
 	sessions: { SessionInfo },
 	statuses: { SessionStatus }?,
-	ephemeral_names: { [string]: boolean }?
+	ephemeral_names: { [string]: boolean }?,
+	prev_sessions: { SessionInfo }?
 ): { SessionInfo }
 	local by_name_ep: { [string]: SessionStatus } = {}
+	local by_name_no_ep: { [string]: SessionStatus } = {}
 	local by_name: { [string]: SessionStatus } = {}
 	if statuses then
 		for _, st in statuses do
@@ -411,7 +415,18 @@ function Colab.merge_sessions(
 				by_name[st.name] = st
 				if st.endpoint ~= "" then
 					by_name_ep[st.name .. "\0" .. st.endpoint] = st
+				else
+					by_name_no_ep[st.name] = st
 				end
+			end
+		end
+	end
+
+	local prev_by_name_ep: { [string]: SessionInfo } = {}
+	if statuses == nil and prev_sessions ~= nil then
+		for _, p in prev_sessions do
+			if not p.orphaned and p.name ~= "" and p.endpoint ~= "" then
+				prev_by_name_ep[p.name .. "\0" .. p.endpoint] = p
 			end
 		end
 	end
@@ -419,8 +434,17 @@ function Colab.merge_sessions(
 	local out: { SessionInfo } = {}
 	for _, s in sessions do
 		local st: SessionStatus? = nil
+		local prev: SessionInfo? = nil
 		if not s.orphaned then
-			st = by_name_ep[s.name .. "\0" .. s.endpoint] or by_name[s.name]
+			if statuses then
+				if s.endpoint ~= "" then
+					st = by_name_ep[s.name .. "\0" .. s.endpoint] or by_name_no_ep[s.name]
+				else
+					st = by_name[s.name]
+				end
+			elseif prev_sessions ~= nil and s.endpoint ~= "" then
+				prev = prev_by_name_ep[s.name .. "\0" .. s.endpoint]
+			end
 		end
 		local kind: SessionKind
 		if s.orphaned then
@@ -439,9 +463,9 @@ function Colab.merge_sessions(
 			variant = s.variant,
 			orphaned = s.orphaned,
 			kind = kind,
-			status = if st then st.status else s.status,
-			running = if st then st.running else s.running,
-			last_exec = if st then st.last_exec else s.last_exec,
+			status = if st then st.status elseif prev then prev.status else s.status,
+			running = if st then st.running elseif prev then prev.running else s.running,
+			last_exec = if st then st.last_exec elseif prev then prev.last_exec else s.last_exec,
 		})
 	end
 	return out
@@ -477,20 +501,29 @@ function Colab.reconcile_refresh(input: RefreshInput): RefreshOutcome
 		if input.status_ok and input.status_stdout then
 			statuses = Colab.parse_status(input.status_stdout)
 		end
-		local merged = Colab.merge_sessions(parsed, statuses, input.ephemeral_names)
+		local merged = Colab.merge_sessions(
+			parsed,
+			statuses,
+			input.ephemeral_names,
+			if statuses == nil then input.prev_sessions else nil
+		)
 		-- google-colab-cli 0.8.0 exits 0 with an empty list when auth fails and
-		-- sessions.json is empty; cross-check the failing usage call to surface it.
+		-- sessions.json is empty; cross-check the failing usage call and refuse to
+		-- treat an empty list as authoritative on any usage error.
 		if #merged == 0 and not input.usage_ok and input.usage_err_status ~= nil then
-			local uk, ud = Colab.classify_error(input.usage_err_status, input.usage_stderr or "", input.usage_stdout)
-			if uk == "auth" then
-				return {
-					sessions = merged,
-					usage = usage,
-					problem_kind = "auth",
-					problem_detail = ud,
-					updated_sessions = true,
-				}
-			end
+			local uk, ud = Colab.classify_error(
+				input.usage_err_status,
+				input.usage_stderr or "",
+				input.usage_stdout,
+				input.usage_timed_out
+			)
+			return {
+				sessions = input.prev_sessions,
+				usage = usage,
+				problem_kind = uk,
+				problem_detail = ud,
+				updated_sessions = false,
+			}
 		end
 		return {
 			sessions = merged,
@@ -501,7 +534,7 @@ function Colab.reconcile_refresh(input: RefreshInput): RefreshOutcome
 		}
 	end
 
-	local sk, sd = Colab.classify_error(input.sess_status, input.sess_stderr, input.sess_stdout)
+	local sk, sd = Colab.classify_error(input.sess_status, input.sess_stderr, input.sess_stdout, input.sess_timed_out)
 	return {
 		sessions = input.prev_sessions,
 		usage = usage,
@@ -620,35 +653,196 @@ function Colab.find_preset(id: string?): Preset?
 	return nil
 end
 
+local BOX_PREFIXES = { "┌", "│", "└", "─", "╭", "╰", "├", "┤", "┬", "┴", "┼" }
+
+local NETWORK_PATTERNS = {
+	"unexpected_eof_while_reading",
+	"sslerror",
+	"ssleoferror",
+	"proxyerror",
+	"connectionerror",
+	"readtimeout",
+	"connection reset",
+	"max retries exceeded",
+	"eof occurred in violation of",
+}
+
+local AUTH_PATTERNS = {
+	"oauth",
+	"credentials",
+	"login",
+	"401",
+	"unauthenticated",
+}
+
+local KEY_PATTERNS = {
+	"no ssh public key",
+	"unsupported key type",
+	"ssh-rsa",
+	"ed25519",
+}
+
+local function matches_any(lower: string, patterns: { string }): boolean
+	for _, pat in patterns do
+		if string.find(lower, pat, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+local function is_box_border_line(trimmed: string): boolean
+	if trimmed == "" then
+		return false
+	end
+	for _, p in BOX_PREFIXES do
+		if string.sub(trimmed, 1, #p) == p then
+			return true
+		end
+	end
+	if string.sub(trimmed, 1, 3) == "+--" then
+		return true
+	end
+	if string.sub(trimmed, 1, 1) == "|" then
+		return true
+	end
+	if string.match(trimmed, "^%-%-%-+") ~= nil then
+		return true
+	end
+	return false
+end
+
+function Colab.extract_error_detail(s: string): string
+	local clean = Colab.strip_update_banner(s)
+	local first_non_border = ""
+	local has_traceback = false
+	local exc_block: { string } = {}
+	local last_exc_block: { string } = {}
+	local block_open = false
+	local saw_box_after_tb = false
+
+	local start = 1
+	local len = #clean
+	while start <= len + 1 do
+		local nl = string.find(clean, "\n", start, true)
+		local line: string
+		if nl then
+			line = string.sub(clean, start, nl - 1)
+			start = nl + 1
+		else
+			if start > len then
+				break
+			end
+			line = string.sub(clean, start)
+			start = len + 1
+		end
+		local raw_line = string.gsub(line, "\r$", "")
+		local trimmed = Colab.trim(raw_line)
+		local is_border = is_box_border_line(trimmed)
+
+		if first_non_border == "" and trimmed ~= "" and not is_border then
+			first_non_border = trimmed
+		end
+
+		if string.find(trimmed, "Traceback (most recent call last)", 1, true) ~= nil then
+			has_traceback = true
+			saw_box_after_tb = is_border
+			exc_block = {}
+			last_exc_block = {}
+			block_open = false
+		elseif is_border then
+			if #exc_block > 0 then
+				last_exc_block = exc_block
+				exc_block = {}
+			end
+			if has_traceback then
+				saw_box_after_tb = true
+			end
+			block_open = false
+		elseif has_traceback then
+			if trimmed == "" then
+				if #exc_block > 0 then
+					last_exc_block = exc_block
+					exc_block = {}
+				end
+				block_open = false
+			elseif string.find(trimmed, "^During handling of the above exception")
+				or string.find(trimmed, "^The above exception was the direct cause")
+			then
+				if #exc_block > 0 then
+					last_exc_block = exc_block
+					exc_block = {}
+				end
+				block_open = false
+			elseif saw_box_after_tb then
+				if block_open or #last_exc_block == 0 then
+					table.insert(exc_block, trimmed)
+					block_open = true
+				end
+			else
+				if string.match(raw_line, "^%S") ~= nil then
+					table.insert(exc_block, trimmed)
+					block_open = true
+				elseif block_open then
+					last_exc_block = exc_block
+					exc_block = {}
+					block_open = false
+				end
+			end
+		end
+	end
+
+	if has_traceback then
+		local chosen = if #exc_block > 0 then exc_block else last_exc_block
+		if #chosen > 0 then
+			return table.concat(chosen, " ")
+		end
+	end
+	return first_non_border
+end
+
 function Colab.first_line(s: string): string
 	local trimmed = Colab.trim(Colab.strip_update_banner(s))
 	local line = string.match(trimmed, "^([^\r\n]+)")
 	return line or trimmed
 end
 
-function Colab.classify_error(status: number, stderr: string, stdout: string): (string, string)
+function Colab.classify_error(status: number, stderr: string, stdout: string, timed_out: boolean?): (string, string)
+	if timed_out == true then
+		return "network", "Command timed out waiting for Google Colab"
+	end
 	local clean_err = Colab.strip_update_banner(stderr)
 	local clean_out = Colab.strip_update_banner(stdout)
-	local combined = clean_err .. "\n" .. clean_out
-	local lower = string.lower(combined)
-	if string.find(lower, "oauth", 1, true)
-		or string.find(lower, "credentials", 1, true)
-		or string.find(lower, "login", 1, true)
-		or string.find(lower, "401", 1, true)
-		or string.find(lower, "unauthenticated", 1, true)
-	then
-		return "auth", Colab.first_line(combined)
+	local err_has_content = Colab.trim(clean_err) ~= ""
+	local primary = if err_has_content then clean_err else clean_out
+	local secondary = if err_has_content then clean_out else clean_err
+	local detail = Colab.extract_error_detail(primary)
+	if detail == "" then
+		detail = Colab.extract_error_detail(secondary)
 	end
-	if string.find(lower, "no ssh public key", 1, true)
-		or string.find(lower, "unsupported key type", 1, true)
-		or string.find(lower, "ssh-rsa", 1, true)
-		or string.find(lower, "ed25519", 1, true)
-	then
-		return "key", Colab.first_line(combined)
-	end
-	local detail = Colab.first_line(if Colab.trim(clean_err) ~= "" then clean_err else clean_out)
 	if detail == "" then
 		detail = "colab exited with status " .. tostring(status)
+	end
+	local detail_lower = string.lower(detail)
+	if matches_any(detail_lower, NETWORK_PATTERNS) then
+		return "network", detail
+	end
+	if matches_any(detail_lower, AUTH_PATTERNS) then
+		return "auth", detail
+	end
+	if matches_any(detail_lower, KEY_PATTERNS) then
+		return "key", detail
+	end
+	local combined = clean_err .. "\n" .. clean_out
+	local combined_lower = string.lower(combined)
+	local has_tb = string.find(combined_lower, "traceback (most recent call last)", 1, true) ~= nil
+	if not has_tb then
+		if matches_any(combined_lower, AUTH_PATTERNS) then
+			return "auth", detail
+		end
+		if matches_any(combined_lower, KEY_PATTERNS) then
+			return "key", detail
+		end
 	end
 	return "failed", detail
 end
@@ -656,10 +850,27 @@ end
 function Colab.build_colab_url(endpoint: string, host: string?): string?
 	local trimmed = Colab.trim(endpoint)
 	if string.sub(trimmed, 1, 8) == "https://" then
-		if string.find(trimmed, "%s") ~= nil then
+		if string.find(trimmed, "[%s'\"]") ~= nil then
 			return nil
 		end
-		return trimmed
+		local authority = string.match(trimmed, "^https://([^/%?#]+)")
+		if not authority or authority == "" or string.find(authority, "@", 1, true) ~= nil then
+			return nil
+		end
+		local host_part = string.match(authority, "^([^:]+)$") or string.match(authority, "^([^:]+):%d+$")
+		if not host_part then
+			return nil
+		end
+		local h = string.lower(host_part)
+		if string.match(h, "^[%w%.%-]+$") == nil or string.find(h, "..", 1, true) ~= nil then
+			return nil
+		end
+		if h == "colab.research.google.com" or string.match(h, "^[%w%-%.]+%.colab%.dev$") ~= nil then
+			if string.sub(h, 1, 1) ~= "." then
+				return trimmed
+			end
+		end
+		return nil
 	end
 	local ep = Colab.sanitize_endpoint(trimmed)
 	if not ep then
@@ -780,7 +991,7 @@ function Colab.build_unassign_spec(py_bin: string, endpoint: string): CommandSpe
 		"try:",
 		"    state.client.unassign(ep)",
 		"except EOFError:",
-		"    print(\"[colab] OAuth authentication required for unassign (run 'colab usage' to sign in)\", file=sys.stderr)",
+		"    print(\"[colab] OAuth authentication required (or token refresh failed due to a network error); run 'colab usage' to verify\", file=sys.stderr)",
 		"    sys.exit(1)",
 		"except Exception as e:",
 		"    print(f'[colab] Failed to unassign {ep}: {e}', file=sys.stderr)",
