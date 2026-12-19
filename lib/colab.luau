@@ -11,6 +11,10 @@ export type Preset = {
 	high_mem: boolean,
 }
 
+export type SessionKind = "named" | "ephemeral" | "orphaned"
+export type RuntimeStatus = "IDLE" | "BUSY" | "UNKNOWN"
+export type FilterTab = "all" | "named" | "orphaned"
+
 export type SessionInfo = {
 	key: string,
 	name: string,
@@ -19,6 +23,93 @@ export type SessionInfo = {
 	shape: string,
 	variant: string,
 	orphaned: boolean,
+	kind: SessionKind,
+	status: RuntimeStatus,
+	running: string?,
+	last_exec: string?,
+}
+
+export type SessionStatus = {
+	name: string,
+	endpoint: string,
+	hardware: string,
+	shape: string,
+	variant: string,
+	status: RuntimeStatus,
+	running: string?,
+	last_exec: string?,
+}
+
+export type ConfirmAction =
+	{ kind: "stop_one", session: SessionInfo }
+	| { kind: "stop_orphans", targets: { SessionInfo } }
+	| { kind: "stop_all", targets: { SessionInfo } }
+	| { kind: "restart_kernel", session: SessionInfo }
+
+export type ConfirmPrompt = {
+	title: string,
+	detail: string,
+	confirm_label: string,
+	tone: "warning" | "error",
+}
+
+export type KvMutation = {
+	seq: number,
+	op: string,
+	target: string?,
+	at: number,
+}
+
+export type EphemeralEntry = {
+	session: string,
+	window_key: string,
+	created_at: number,
+	status: "active" | "stopping" | "leaked",
+}
+
+export type CommandSpec = {
+	kind: "cli" | "python",
+	args: { string },
+	timeout_ms: number,
+}
+
+export type RefreshInput = {
+	sess_ok: boolean,
+	sess_stdout: string,
+	sess_stderr: string,
+	sess_status: number,
+	usage_ok: boolean,
+	usage_stdout: string,
+	usage_stderr: string?,
+	usage_err_status: number?,
+	status_ok: boolean?,
+	status_stdout: string?,
+	prev_sessions: { SessionInfo }?,
+	prev_usage: UsageInfo?,
+	ephemeral_names: { [string]: boolean }?,
+}
+
+export type RefreshOutcome = {
+	sessions: { SessionInfo }?,
+	usage: UsageInfo?,
+	problem_kind: string?,
+	problem_detail: string?,
+	updated_sessions: boolean,
+}
+
+export type WidgetSnapshot = {
+	bin: string?,
+	sessions: { SessionInfo }?,
+	usage: UsageInfo?,
+	fetched: number?,
+	problem_kind: string?,
+}
+
+export type WidgetSpecView = {
+	text: string,
+	icon: string,
+	tone: string,
+	title: string,
 }
 
 export type UsageInfo = {
@@ -38,6 +129,14 @@ export type SshLaunchOpts = {
 }
 
 local Colab = {}
+
+Colab.KV = {
+	snapshot = "snapshot",
+	resolved_bin = "resolved_bin",
+	resolved_python = "resolved_python",
+	ephemeral_panes = "ephemeral_panes",
+	mutation = "mutation",
+}
 
 Colab.PRESETS = {
 	{ id = "cpu", label = "CPU (Standard)", detail = "Default CPU runtime", icon = "cpu", gpu = nil, tpu = nil, high_mem = false },
@@ -64,6 +163,10 @@ function Colab.shell_quote(s: string): string
 	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
 end
 
+function Colab.is_absolute_path(path: string): boolean
+	return string.sub(path, 1, 1) == "/" or string.match(path, "^%a:[/\\]") ~= nil
+end
+
 function Colab.sanitize_name(raw: string?): string?
 	if raw == nil then
 		return nil
@@ -76,6 +179,66 @@ function Colab.sanitize_name(raw: string?): string?
 		return nil
 	end
 	return s
+end
+
+function Colab.sanitize_endpoint(raw: string?): string?
+	if raw == nil then
+		return nil
+	end
+	local s = Colab.trim(raw)
+	if s == "" then
+		return nil
+	end
+	if string.match(s, "^[%w%-_]+$") == nil then
+		return nil
+	end
+	return s
+end
+
+function Colab.strip_update_banner(s: string): string
+	if string.find(s, "[colab] A new version of Colab CLI is available", 1, true) == nil then
+		return s
+	end
+	local kept: { string } = {}
+	local in_banner = false
+	local start = 1
+	local len = #s
+	while start <= len + 1 do
+		local nl = string.find(s, "\n", start, true)
+		local line: string
+		if nl then
+			line = string.sub(s, start, nl - 1)
+			start = nl + 1
+		else
+			if start > len then
+				break
+			end
+			line = string.sub(s, start)
+			start = len + 1
+		end
+		local raw_line = string.gsub(line, "\r$", "")
+		local trimmed = Colab.trim(raw_line)
+		if string.find(trimmed, "^%[colab%] A new version of Colab CLI is available") then
+			in_banner = true
+		elseif in_banner then
+			if trimmed == "" then
+				in_banner = false
+			elseif string.find(trimmed, "colab update --install", 1, true)
+				or (string.find(trimmed, "Run '", 1, true) and string.find(trimmed, "to update", 1, true))
+				or string.find(trimmed, '"enable_update_check": false', 1, true)
+				or string.find(trimmed, "^%[colab%] You can run ")
+				or string.find(trimmed, "^%[colab%] To silence this check")
+			then
+				-- Skip continuation lines belonging to the auto-update banner.
+			else
+				in_banner = false
+				table.insert(kept, raw_line)
+			end
+		else
+			table.insert(kept, raw_line)
+		end
+	end
+	return table.concat(kept, "\n")
 end
 
 function Colab.url_encode(s: string): string
@@ -160,8 +323,9 @@ function Colab.candidate_bins(getenv: (string) -> string?, plugin_dir: string?):
 end
 
 function Colab.parse_sessions(stdout: string): { SessionInfo }
+	local clean = Colab.strip_update_banner(stdout)
 	local list: { SessionInfo } = {}
-	for line in string.gmatch(stdout, "[^\r\n]+") do
+	for line in string.gmatch(clean, "[^\r\n]+") do
 		local name, endpoint, hw, shape, variant = string.match(
 			line,
 			"^%[([^%]]+)%]%s+([^%s|]+)%s*|%s*Hardware:%s*([^|]+)%s*|%s*Shape:%s*([^|]+)%s*|%s*Variant:%s*(.+)$"
@@ -169,6 +333,7 @@ function Colab.parse_sessions(stdout: string): { SessionInfo }
 		if name and endpoint and hw and shape and variant then
 			local clean_name = Colab.trim(name)
 			local clean_endpoint = Colab.trim(endpoint)
+			local variant_part = string.match(variant, "^([^|]+)%s*|%s*Status:%s*.*$") or variant
 			local orphaned = clean_name == "?"
 			table.insert(list, {
 				key = if orphaned then "orphan:" .. clean_endpoint else "sess:" .. clean_name,
@@ -176,18 +341,117 @@ function Colab.parse_sessions(stdout: string): { SessionInfo }
 				endpoint = clean_endpoint,
 				hardware = Colab.trim(hw),
 				shape = Colab.trim(shape),
-				variant = Colab.trim(variant),
+				variant = Colab.trim(variant_part),
 				orphaned = orphaned,
+				kind = if orphaned then "orphaned" else "named",
+				status = "UNKNOWN",
 			})
 		end
 	end
 	return list
 end
 
+function Colab.parse_status(stdout: string): { SessionStatus }
+	local clean = Colab.strip_update_banner(stdout)
+	local list: { SessionStatus } = {}
+	local last: SessionStatus? = nil
+	for line in string.gmatch(clean, "[^\r\n]+") do
+		local name, endpoint, hw, shape, variant, status_raw = string.match(
+			line,
+			"^%[([^%]]+)%]%s+([^%s|]+)%s*|%s*Hardware:%s*([^|]+)%s*|%s*Shape:%s*([^|]+)%s*|%s*Variant:%s*([^|]+)%s*|%s*Status:%s*(.+)$"
+		)
+		if name and endpoint and hw and shape and variant and status_raw then
+			local st_trim = Colab.trim(status_raw)
+			local status: RuntimeStatus = "UNKNOWN"
+			local running: string? = nil
+			if st_trim == "IDLE" then
+				status = "IDLE"
+			elseif string.sub(st_trim, 1, 4) == "BUSY" then
+				status = "BUSY"
+				local inside = string.match(st_trim, "^BUSY%s*%((.*)%)%s*$")
+				if inside then
+					local r = Colab.trim(inside)
+					if r ~= "" then
+						running = r
+					end
+				end
+			end
+			local entry: SessionStatus = {
+				name = Colab.trim(name),
+				endpoint = Colab.trim(endpoint),
+				hardware = Colab.trim(hw),
+				shape = Colab.trim(shape),
+				variant = Colab.trim(variant),
+				status = status,
+				running = running,
+				last_exec = nil,
+			}
+			table.insert(list, entry)
+			last = entry
+		elseif last ~= nil then
+			local exec_info = string.match(line, "^%s+Last Execution:%s*(.+)$")
+			if exec_info then
+				last.last_exec = Colab.trim(exec_info)
+			end
+		end
+	end
+	return list
+end
+
+function Colab.merge_sessions(
+	sessions: { SessionInfo },
+	statuses: { SessionStatus }?,
+	ephemeral_names: { [string]: boolean }?
+): { SessionInfo }
+	local by_name_ep: { [string]: SessionStatus } = {}
+	local by_name: { [string]: SessionStatus } = {}
+	if statuses then
+		for _, st in statuses do
+			if st.name ~= "" and st.name ~= "?" then
+				by_name[st.name] = st
+				if st.endpoint ~= "" then
+					by_name_ep[st.name .. "\0" .. st.endpoint] = st
+				end
+			end
+		end
+	end
+
+	local out: { SessionInfo } = {}
+	for _, s in sessions do
+		local st: SessionStatus? = nil
+		if not s.orphaned then
+			st = by_name_ep[s.name .. "\0" .. s.endpoint] or by_name[s.name]
+		end
+		local kind: SessionKind
+		if s.orphaned then
+			kind = "orphaned"
+		elseif ephemeral_names and ephemeral_names[s.name] then
+			kind = "ephemeral"
+		else
+			kind = "named"
+		end
+		table.insert(out, {
+			key = s.key,
+			name = s.name,
+			endpoint = s.endpoint,
+			hardware = s.hardware,
+			shape = s.shape,
+			variant = s.variant,
+			orphaned = s.orphaned,
+			kind = kind,
+			status = if st then st.status else s.status,
+			running = if st then st.running else s.running,
+			last_exec = if st then st.last_exec else s.last_exec,
+		})
+	end
+	return out
+end
+
 function Colab.parse_usage(stdout: string): UsageInfo?
-	local balance = string.match(stdout, "Current balance:%s*([%d%.]+)")
-	local rate = string.match(stdout, "Usage rate:%s*([%d%.]+/hr)")
-	local assignments = string.match(stdout, "Active assignments:%s*(%d+)")
+	local clean = Colab.strip_update_banner(stdout)
+	local balance = string.match(clean, "Current balance:%s*([%d%.]+)")
+	local rate = string.match(clean, "Usage rate:%s*([%d%.]+/hr)")
+	local assignments = string.match(clean, "Active assignments:%s*(%d+)")
 	if not balance and not rate and not assignments then
 		return nil
 	end
@@ -195,6 +459,55 @@ function Colab.parse_usage(stdout: string): UsageInfo?
 		balance = balance or "?",
 		rate = rate or "?/hr",
 		assignments = assignments or "?",
+	}
+end
+
+function Colab.reconcile_refresh(input: RefreshInput): RefreshOutcome
+	local usage: UsageInfo? = input.prev_usage
+	if input.usage_ok then
+		local parsed_usage = Colab.parse_usage(input.usage_stdout)
+		if parsed_usage then
+			usage = parsed_usage
+		end
+	end
+
+	if input.sess_ok then
+		local parsed = Colab.parse_sessions(input.sess_stdout)
+		local statuses: { SessionStatus }? = nil
+		if input.status_ok and input.status_stdout then
+			statuses = Colab.parse_status(input.status_stdout)
+		end
+		local merged = Colab.merge_sessions(parsed, statuses, input.ephemeral_names)
+		-- google-colab-cli 0.8.0 exits 0 with an empty list when auth fails and
+		-- sessions.json is empty; cross-check the failing usage call to surface it.
+		if #merged == 0 and not input.usage_ok and input.usage_err_status ~= nil then
+			local uk, ud = Colab.classify_error(input.usage_err_status, input.usage_stderr or "", input.usage_stdout)
+			if uk == "auth" then
+				return {
+					sessions = merged,
+					usage = usage,
+					problem_kind = "auth",
+					problem_detail = ud,
+					updated_sessions = true,
+				}
+			end
+		end
+		return {
+			sessions = merged,
+			usage = usage,
+			problem_kind = nil,
+			problem_detail = nil,
+			updated_sessions = true,
+		}
+	end
+
+	local sk, sd = Colab.classify_error(input.sess_status, input.sess_stderr, input.sess_stdout)
+	return {
+		sessions = input.prev_sessions,
+		usage = usage,
+		problem_kind = sk,
+		problem_detail = sd,
+		updated_sessions = false,
 	}
 end
 
@@ -308,13 +621,15 @@ function Colab.find_preset(id: string?): Preset?
 end
 
 function Colab.first_line(s: string): string
-	local trimmed = Colab.trim(s)
+	local trimmed = Colab.trim(Colab.strip_update_banner(s))
 	local line = string.match(trimmed, "^([^\r\n]+)")
 	return line or trimmed
 end
 
 function Colab.classify_error(status: number, stderr: string, stdout: string): (string, string)
-	local combined = stderr .. "\n" .. stdout
+	local clean_err = Colab.strip_update_banner(stderr)
+	local clean_out = Colab.strip_update_banner(stdout)
+	local combined = clean_err .. "\n" .. clean_out
 	local lower = string.lower(combined)
 	if string.find(lower, "oauth", 1, true)
 		or string.find(lower, "credentials", 1, true)
@@ -331,11 +646,338 @@ function Colab.classify_error(status: number, stderr: string, stdout: string): (
 	then
 		return "key", Colab.first_line(combined)
 	end
-	local detail = Colab.first_line(if stderr ~= "" then stderr else stdout)
+	local detail = Colab.first_line(if Colab.trim(clean_err) ~= "" then clean_err else clean_out)
 	if detail == "" then
 		detail = "colab exited with status " .. tostring(status)
 	end
 	return "failed", detail
+end
+
+function Colab.build_colab_url(endpoint: string, host: string?): string?
+	local trimmed = Colab.trim(endpoint)
+	if string.sub(trimmed, 1, 8) == "https://" then
+		if string.find(trimmed, "%s") ~= nil then
+			return nil
+		end
+		return trimmed
+	end
+	local ep = Colab.sanitize_endpoint(trimmed)
+	if not ep then
+		return nil
+	end
+	local host_clean = string.gsub(Colab.trim(host or "https://colab.research.google.com"), "/+$", "")
+	return host_clean
+		.. "/notebooks/empty.ipynb?dbu="
+		.. Colab.url_encode("/tun/m/" .. ep)
+		.. "#datalabBackendUrl="
+		.. host_clean
+		.. "/tun/m/"
+		.. ep
+end
+
+function Colab.extract_shebang_python(text: string): string?
+	local first = string.match(text, "^([^\r\n]+)")
+	if not first then
+		return nil
+	end
+	local line = Colab.trim(string.gsub(first, "\r$", ""))
+	if string.sub(line, 1, 2) ~= "#!" then
+		return nil
+	end
+	local rest = Colab.trim(string.sub(line, 3))
+	if rest == "" then
+		return nil
+	end
+	local env_rest = string.match(rest, "^/usr/bin/env%s+(.+)$")
+	if env_rest then
+		rest = string.match(env_rest, "^%-S%s+(.+)$") or env_rest
+		rest = Colab.trim(rest)
+	end
+	local token: string?
+	local first_ch = string.sub(rest, 1, 1)
+	if first_ch == '"' then
+		token = string.match(rest, '^"([^"]+)"')
+	elseif first_ch == "'" then
+		token = string.match(rest, "^'([^']+)'")
+	else
+		token = string.match(rest, "^(%S+)")
+	end
+	if not token or token == "" then
+		return nil
+	end
+	if string.find(string.lower(token), "python", 1, true) == nil then
+		return nil
+	end
+	return token
+end
+
+function Colab.candidate_pythons(
+	colab_bin: string?,
+	getenv: (string) -> string?,
+	os_name: string?,
+	shebang_line: string?
+): { string }
+	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local function add(path: string?)
+		if path and path ~= "" and not seen[path] then
+			seen[path] = true
+			table.insert(out, path)
+		end
+	end
+
+	add(getenv("TERN_COLAB_PYTHON"))
+	if shebang_line and shebang_line ~= "" then
+		add(Colab.extract_shebang_python(shebang_line))
+	end
+	if os_name == "windows" then
+		local appdata = getenv("APPDATA")
+		if appdata and appdata ~= "" then
+			add(appdata .. "/uv/tools/google-colab-cli/Scripts/python.exe")
+		end
+		local localappdata = getenv("LOCALAPPDATA")
+		if localappdata and localappdata ~= "" then
+			add(localappdata .. "/uv/tools/google-colab-cli/Scripts/python.exe")
+		end
+	end
+	if colab_bin and Colab.is_absolute_path(colab_bin) then
+		local dir = string.match(colab_bin, "^(.*)[/\\][^/\\]+$")
+		if dir and dir ~= "" then
+			if os_name == "windows" then
+				add(dir .. "/python.exe")
+				add(dir .. "/python")
+			else
+				add(dir .. "/python3")
+				add(dir .. "/python")
+			end
+		end
+	end
+	if os_name ~= "windows" then
+		local home = getenv("HOME")
+		if home and home ~= "" then
+			add(home .. "/.local/share/uv/tools/google-colab-cli/bin/python")
+			add(home .. "/.local/pipx/venvs/google-colab-cli/bin/python")
+		end
+	end
+	add("python3")
+	add("python")
+	return out
+end
+
+function Colab.build_unassign_spec(py_bin: string, endpoint: string): CommandSpec?
+	if py_bin == "" then
+		return nil
+	end
+	local ep = Colab.sanitize_endpoint(endpoint)
+	if not ep then
+		return nil
+	end
+	-- Pass the validated endpoint via sys.argv[1] so it is never interpolated into code.
+	local script = table.concat({
+		"import sys",
+		"from colab_cli.common import state",
+		"ep = sys.argv[1]",
+		"try:",
+		"    state.client.unassign(ep)",
+		"except EOFError:",
+		"    print(\"[colab] OAuth authentication required for unassign (run 'colab usage' to sign in)\", file=sys.stderr)",
+		"    sys.exit(1)",
+		"except Exception as e:",
+		"    print(f'[colab] Failed to unassign {ep}: {e}', file=sys.stderr)",
+		"    sys.exit(1)",
+		"print(f'[colab] Unassigned {ep}')",
+	}, "\n")
+	return {
+		kind = "python",
+		args = { py_bin, "-c", script, ep },
+		timeout_ms = 20000,
+	}
+end
+
+function Colab.build_stop_spec(session: SessionInfo, py_bin: string?): (CommandSpec?, string?)
+	if not session.orphaned then
+		local safe = Colab.sanitize_name(session.name)
+		if not safe then
+			return nil, "invalid session name"
+		end
+		return {
+			kind = "cli",
+			args = { "stop", "-s", safe },
+			timeout_ms = 20000,
+		}, nil
+	end
+	if not py_bin or py_bin == "" then
+		return nil, "no compatible Python interpreter found for unassign"
+	end
+	local spec = Colab.build_unassign_spec(py_bin, session.endpoint)
+	if not spec then
+		return nil, "invalid orphaned endpoint"
+	end
+	return spec, nil
+end
+
+function Colab.build_restart_kernel_spec(session_name: string): CommandSpec?
+	local safe = Colab.sanitize_name(session_name)
+	if not safe then
+		return nil
+	end
+	return {
+		kind = "cli",
+		args = { "restart-kernel", "-s", safe },
+		timeout_ms = 20000,
+	}
+end
+
+function Colab.filter_sessions(sessions: { SessionInfo }, tab: FilterTab): { SessionInfo }
+	local out: { SessionInfo } = {}
+	for _, s in sessions do
+		if tab == "all" or (tab == "named" and not s.orphaned) or (tab == "orphaned" and s.orphaned) then
+			table.insert(out, s)
+		end
+	end
+	return out
+end
+
+function Colab.count_kinds(sessions: { SessionInfo }): { total: number, named: number, ephemeral: number, orphaned: number }
+	local named = 0
+	local ephemeral = 0
+	local orphaned = 0
+	for _, s in sessions do
+		if s.orphaned then
+			orphaned += 1
+		else
+			named += 1
+			if s.kind == "ephemeral" then
+				ephemeral += 1
+			end
+		end
+	end
+	return {
+		total = #sessions,
+		named = named,
+		ephemeral = ephemeral,
+		orphaned = orphaned,
+	}
+end
+
+function Colab.confirm_prompt(action: ConfirmAction): ConfirmPrompt
+	if action.kind == "stop_one" then
+		local s = action.session
+		if s.orphaned then
+			return {
+				title = "Unassign untracked runtime?",
+				detail = s.hardware .. " · " .. s.endpoint .. " — stops the VM immediately.",
+				confirm_label = "Unassign",
+				tone = "error",
+			}
+		end
+		local shape_suffix = if s.shape ~= "" then " · " .. s.shape else ""
+		return {
+			title = "Stop " .. s.name .. "?",
+			detail = s.hardware .. shape_suffix .. " — unsaved VM state will be lost.",
+			confirm_label = "Stop",
+			tone = "error",
+		}
+	elseif action.kind == "stop_orphans" then
+		local n = #action.targets
+		return {
+			title = "Clean " .. tostring(n) .. " untracked " .. (if n == 1 then "runtime" else "runtimes") .. "?",
+			detail = "Calls Colab unassign on each orphaned [?] endpoint.",
+			confirm_label = "Clean " .. tostring(n),
+			tone = "error",
+		}
+	elseif action.kind == "stop_all" then
+		local n = #action.targets
+		return {
+			title = "Stop all " .. tostring(n) .. " active " .. (if n == 1 then "runtime" else "runtimes") .. "?",
+			detail = "Stops every named and untracked Colab runtime shown.",
+			confirm_label = "Stop All (" .. tostring(n) .. ")",
+			tone = "error",
+		}
+	end
+	return {
+		title = "Restart kernel for " .. action.session.name .. "?",
+		detail = "In-memory Python variables and running cells will be reset.",
+		confirm_label = "Restart",
+		tone = "warning",
+	}
+end
+
+function Colab.next_mutation(prev: any, op: string, target: string?, now: number): KvMutation
+	local prev_seq = if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0
+	return {
+		seq = prev_seq + 1,
+		op = op,
+		target = target,
+		at = now,
+	}
+end
+
+function Colab.mutation_key(mut: any): string
+	if type(mut) ~= "table" or type(mut.seq) ~= "number" or type(mut.at) ~= "number" or type(mut.op) ~= "string" then
+		return ""
+	end
+	local target = if type(mut.target) == "string" then mut.target else ""
+	return tostring(mut.seq) .. ":" .. tostring(mut.at) .. ":" .. mut.op .. ":" .. target
+end
+
+function Colab.format_widget_view(usage: UsageInfo?, sessions: { SessionInfo }?, problem_kind: string?): WidgetSpecView
+	local orphans = 0
+	if sessions then
+		for _, s in sessions do
+			if s.orphaned then
+				orphans += 1
+			end
+		end
+	end
+	if problem_kind ~= nil then
+		return {
+			text = "Colab (!)",
+			icon = "warn",
+			tone = "warning",
+			title = "Colab error: " .. problem_kind,
+		}
+	end
+	if not usage then
+		if orphans > 0 then
+			return {
+				text = "Colab · " .. tostring(orphans) .. "?",
+				icon = "server",
+				tone = "warning",
+				title = tostring(orphans) .. " untracked Colab runtime(s)",
+			}
+		end
+		return {
+			text = "Colab",
+			icon = "server",
+			tone = "muted",
+			title = "Open Colab Sessions",
+		}
+	end
+	local balance_num = tonumber(usage.balance)
+	local rate_num = tonumber(string.match(usage.rate, "^[%d%.]+")) or 0
+	local bal_str = if balance_num then string.format("%.1f", balance_num) else usage.balance
+	local text = bal_str .. " CU"
+	if rate_num > 0 then
+		text ..= " · " .. usage.rate
+	end
+	if orphans > 0 then
+		text ..= " · " .. tostring(orphans) .. "?"
+	end
+	local tone = if orphans > 0 or (balance_num ~= nil and balance_num < 10)
+		then "warning"
+		elseif rate_num > 0 then "accent"
+		else "muted"
+	local title = "Balance: " .. usage.balance .. " CU · Rate: " .. usage.rate .. " · Active: " .. usage.assignments
+	if orphans > 0 then
+		title ..= " · Untracked: " .. tostring(orphans)
+	end
+	return {
+		text = text,
+		icon = "server",
+		tone = tone,
+		title = title,
+	}
 end
 
 return Colab
